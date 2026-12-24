@@ -1,0 +1,296 @@
+<!doctype html>
+<html lang="nl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Mijn boodschappen</title>
+<style>
+:root{--bg:#f6f4ee;--card:#fff;--ink:#1d2a22;--soft:#5d6b62;--green:#1f7a46;--win:#e3f4e8;--line:#ddd8cc}
+@media(prefers-color-scheme:dark){:root{--bg:#141a16;--card:#1f2822;--ink:#eef3ee;--soft:#a5b4a9;--green:#5fd08c;--win:#1d3b28;--line:#34423a}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:18px/1.6 Verdana,Arial,sans-serif;letter-spacing:.01em}
+main{max-width:640px;margin:0 auto;padding:16px}
+h1{font-size:1.5rem;margin:.2em 0}
+h2{font-size:1.15rem;margin:0}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px;margin:12px 0}
+input,button{font:inherit;border-radius:10px;border:1px solid var(--line);padding:10px 14px;background:var(--card);color:var(--ink)}
+button{cursor:pointer}
+.main{background:var(--green);color:var(--bg);border-color:var(--green);font-weight:bold}
+form{display:flex;gap:8px}form input{flex:1;min-width:0}
+.row{display:flex;justify-content:space-between;gap:10px;align-items:center;padding:8px;border-top:1px solid var(--line)}
+.win{background:var(--win);border-radius:10px}
+.small{font-size:.8rem;color:var(--soft)}
+.price{text-align:right;white-space:nowrap;font-weight:bold}
+.head{display:flex;justify-content:space-between;align-items:center;gap:8px}
+.chips{display:flex;flex-wrap:wrap;gap:8px}
+.chips button[aria-pressed="true"]{background:var(--green);color:var(--bg)}
+.link{border:0;background:none;padding:2px 0;text-decoration:underline;color:var(--green);font-size:.85rem}
+</style>
+</head>
+<body>
+<main>
+<h1>Mijn boodschappen</h1>
+<p id="status" class="small" role="status">Prijzen ophalen…</p>
+<input type="file" id="file" accept=".json" hidden>
+
+<form id="add">
+  <input id="term" placeholder="bijv. halfvolle melk" aria-label="Product toevoegen" autocomplete="off">
+  <button class="main">Toevoegen</button>
+</form>
+<p><button type="button" id="scan">📷 Scan streepjescode</button></p>
+<p id="scanmsg" role="status"></p>
+<form id="codeform" hidden><input id="code" inputmode="numeric" placeholder="cijfers onder de streepjes" aria-label="Cijfers van de streepjescode"><button>Zoek</button></form>
+<section id="camera" class="card" hidden>
+  <video id="video" playsinline muted style="width:100%;border-radius:10px"></video>
+  <button type="button" id="stop">Stoppen</button>
+</section>
+
+<div id="total"></div>
+<div id="list"></div>
+
+<details class="card"><summary>Winkels kiezen</summary><div id="stores" class="chips"></div></details>
+<details class="card"><summary>Reservekopie</summary>
+  <p class="small">Je lijst staat alleen op dit apparaat.</p>
+  <button id="export">Kopieer mijn lijst</button>
+  <button id="import">Plak een lijst terug</button>
+</details>
+<p class="small">Prijzen: Checkjebon (open data, MIT-licentie). Het kunnen webwinkelprijzen zijn; in de winkel kan het verschillen.</p>
+</main>
+
+<script>
+const URL_DATA='https://raw.githubusercontent.com/supermarkt/checkjebon/main/data/supermarkets.json';
+const KEY='mijnBoodschappen';
+let stores=[], state={items:[],off:[]}, open=null;
+try{state=Object.assign(state,JSON.parse(localStorage.getItem(KEY)||'{}'))}catch(e){}
+const save=()=>{try{localStorage.setItem(KEY,JSON.stringify(state))}catch(e){}};
+const $=id=>document.getElementById(id);
+const el=(tag,cls,text)=>{const e=document.createElement(tag);if(cls)e.className=cls;if(text!=null)e.textContent=text;return e};
+const btn=(cls,text,fn)=>{const b=el('button',cls,text);b.type='button';b.onclick=fn;return b};
+const euro=n=>'€'+n.toFixed(2).replace('.',',');
+const norm=s=>String(s||'').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'');
+
+// "6 x 330 ml" -> {qty:1.98, unit:'liter'}
+function size(s){
+  const m=norm(s).replace(/,/g,'.').match(/(?:(\d+)\s*x\s*)?(\d+(?:\.\d+)?)\s*(kg|kilo|gram|gr|g|ml|cl|liter|ltr|l|stuks|stuk|st)\b/);
+  if(!m)return null;
+  const n=(+m[1]||1)*+m[2], u=m[3];
+  const f={kg:[1,'kilo'],kilo:[1,'kilo'],gram:[.001,'kilo'],gr:[.001,'kilo'],g:[.001,'kilo'],ml:[.001,'liter'],cl:[.01,'liter'],liter:[1,'liter'],ltr:[1,'liter'],l:[1,'liter'],stuks:[1,'stuk'],stuk:[1,'stuk'],st:[1,'stuk']}[u];
+  return n>0?{qty:n*f[0],unit:f[1]}:null;
+}
+
+function read(data){
+  if(!Array.isArray(data))throw new Error('onbekende opbouw');
+  const out=data.map(s=>({
+    code:String(s.n||s.name||''), name:String(s.c||s.n||s.name||''),
+    products:(s.d||s.products||[]).map(p=>{
+      const name=String(p.n||p.name||''), price=Number(p.p??p.price), amount=String(p.s||p.amount||''), sz=size(amount);
+      return {name,price,amount,key:String(p.l||p.link||name),words:norm(name).split(/[^a-z0-9]+/),per:sz?price/sz.qty:null,unit:sz?sz.unit:null};
+    }).filter(p=>p.name&&p.price>0)
+  })).filter(s=>s.code&&s.products.length);
+  if(!out.length)throw new Error('geen producten gevonden');
+  return out;
+}
+
+// Hele woorden eerst; anders woorden die zo beginnen
+function matches(store,term){
+  const clean=norm(term).trim().replace(/^(albert heijn|ah|jumbo|plus|dirk|hoogvliet|dekamarkt|lidl|aldi|poiesz|vomar|spar|milsani)\s+(?=\S)/,'');
+  const q=clean.split(/[^a-z0-9]+/).filter(Boolean);
+  if(!q.length)return[];
+  const find=test=>store.products.filter(p=>q.every(w=>p.words.some(x=>test(x,w))));
+  let r=find((x,w)=>x===w);
+  if(!r.length)r=find((x,w)=>x.startsWith(w));
+  return r.sort((a,b)=>(a.per??1e9)-(b.per??1e9)||a.price-b.price);
+}
+
+const active=()=>stores.filter(s=>!state.off.includes(s.code));
+
+function offers(item){
+  const list=active().map(store=>{
+    const all=matches(store,item.term), chosen=item.pick[store.code];
+    const p=chosen==='geen'?null:all.find(x=>x.key===chosen)||all[0];
+    return {store,all,p,checked:!!chosen&&!!p&&p.key===chosen};
+  });
+  const found=list.filter(o=>o.p);
+  // Per kilo/liter vergelijken als dat bij alle winkels kan
+  const perUnit=found.length>0&&found.every(o=>o.p.per!=null&&o.p.unit===found[0].p.unit);
+  const value=o=>perUnit?o.p.per:o.p.price;
+  list.sort((a,b)=>(a.p?value(a):1e9)-(b.p?value(b):1e9));
+  return {list,perUnit};
+}
+
+function render(){
+  const list=$('list');list.textContent='';
+  state.items.forEach((item,i)=>{
+    const card=el('section','card'), head=el('div','head');
+    head.append(el('h2',null,item.term),btn('link','verwijder',()=>{if(confirm('"'+item.term+'" verwijderen?')){state.items.splice(i,1);save();render()}}));
+    card.append(head);
+    const tools=el('div','head'), lab=el('label'), box=el('input');
+    box.type='checkbox';box.checked=need(item);box.onchange=()=>{item.need=box.checked;item.done=false;save();render()};
+    lab.append(box,' Nu nodig');tools.append(lab);
+    if(need(item)){
+      const q=el('div');
+      const set=n=>{item.qty=Math.max(1,n);save();render()};
+      q.append(btn(null,'−',()=>set(qty(item)-1)),' '+qty(item)+'× ',btn(null,'+',()=>set(qty(item)+1)));
+      tools.append(q);
+    }
+    card.append(tools);
+    if(!need(item)){list.append(card);return}
+    if(!stores.length){card.append(el('p','small','Nog geen prijzen.'));list.append(card);return}
+    const {list:rows,perUnit}=offers(item);
+    if(!rows.some(o=>o.all.length))card.append(el('p','small','Niets gevonden. Probeer minder woorden.'));
+    rows.forEach((o,n)=>{
+      if(!o.all.length)return;
+      const row=el('div','row'+(n===0&&o.p?' win':'')), left=el('div');
+      left.append(el('div',null,(n===0&&o.p?'✅ ':'')+o.store.name));
+      if(o.p)left.append(el('div','small',o.p.name+(o.p.amount?' · '+o.p.amount:'')));
+      const id=i+'|'+o.store.code;
+      left.append(btn('link',o.checked?'ander pak':'controleer het pak',()=>{open=open===id?null:id;render()}));
+      const right=el('div','price',o.p?euro(o.p.price):'—');
+      if(o.p&&perUnit)right.append(el('div','small',euro(o.p.per)+' per '+o.p.unit));
+      row.append(left,right);card.append(row);
+      if(open===id){
+        const choose=key=>{item.pick[o.store.code]=key;open=null;save();render()};
+        o.all.slice(0,15).forEach(p=>card.append(btn('row',p.name+' · '+p.amount+' · '+euro(p.price),()=>choose(p.key))));
+        card.append(btn('row','Niet meetellen bij deze winkel',()=>choose('geen')));
+      }
+    });
+    list.append(card);
+  });
+  total();
+}
+
+const need=i=>i.need!==false;
+const qty=i=>i.qty||1;
+
+// Goedkoopste verdeling over de gegeven winkels
+function plan(wanted,codes){
+  let sum=0;const lines=[],missing=[];
+  wanted.forEach(w=>{
+    const opts=w.rows.filter(o=>o.p&&codes.includes(o.store.code)).sort((a,b)=>a.p.price-b.p.price);
+    if(!opts.length){missing.push(w.item.term);return}
+    const o=opts[0];sum+=o.p.price*qty(w.item);lines.push({item:w.item,o});
+  });
+  return{sum,lines,missing,codes};
+}
+const better=(a,b)=>!b||a.missing.length<b.missing.length||(a.missing.length===b.missing.length&&a.sum<b.sum-.001);
+
+function total(){
+  const box=$('total');box.textContent='';
+  if(!stores.length)return;
+  const all=state.items.filter(need).map(item=>({item,rows:offers(item).list}));
+  const wanted=all.filter(w=>w.rows.some(o=>o.p)), lost=all.filter(w=>!wanted.includes(w));
+  if(!all.length)return;
+  const card=el('section','card');card.append(el('h2',null,'Waar is het goedkoopst?'));
+  if(lost.length)card.append(el('p','small','Niet gevonden en niet meegeteld: '+lost.map(w=>w.item.term).join(', ')));
+  if(wanted.length){
+    const codes=active().map(s=>s.code);
+    let one,two;
+    codes.forEach((a,i)=>{
+      const p=plan(wanted,[a]);if(better(p,one))one=p;
+      codes.slice(i+1).forEach(b=>{const p2=plan(wanted,[a,b]);if(new Set(p2.lines.map(l=>l.o.store.code)).size===2&&better(p2,two))two=p2});
+    });
+    const name=c=>stores.find(s=>s.code===c).name;
+    const show=(title,p)=>{
+      card.append(el('h2',null,title));
+      const row=el('div','row');row.append(el('div',null,p.codes.map(name).join(' + ')),el('div','price',euro(p.sum)));card.append(row);
+      if(p.missing.length)card.append(el('p','small','Hier niet te koop: '+p.missing.join(', ')));
+      const d=el('details');d.open=state.open===title;d.ontoggle=()=>{if(d.open)state.open=title;else if(state.open===title)state.open=null;save()};
+      d.append(el('summary',null,'Toon boodschappenlijstje'));
+      p.codes.forEach(c=>{
+        d.append(el('h2',null,name(c)));
+        p.lines.filter(l=>l.o.store.code===c).forEach(l=>{
+          const lab=el('label','row'),cb=el('input'),txt=el('span',null,qty(l.item)+'× '+l.o.p.name+(l.o.p.amount?' · '+l.o.p.amount:''));
+          cb.type='checkbox';cb.checked=!!l.item.done;txt.style.flex='1';
+          if(l.item.done)txt.style.textDecoration='line-through';
+          cb.onchange=()=>{l.item.done=cb.checked;save();total()};
+          lab.append(cb,txt,el('span','price',euro(l.o.p.price*qty(l.item))));d.append(lab);
+        });
+      });
+      card.append(d);
+    };
+    show('Alles bij één winkel',one);
+    if(two){
+      show('Verdelen over twee winkels',two);
+      let verdict;
+      if(two.missing.length<one.missing.length)verdict='Met twee winkels vind je meer van je lijstje.';
+      else{const diff=one.sum-two.sum;verdict=diff>.004?'Twee winkels scheelt '+euro(diff)+'.':'Twee winkels levert niets op.'}
+      card.append(el('p',null,verdict));
+    }
+    const unsure=wanted.reduce((n,w)=>n+w.rows.filter(o=>o.p&&!o.checked).length,0);
+    if(unsure)card.append(el('p','small','Let op: nog niet alle pakken zijn gecontroleerd. De app kan een ander formaat hebben gekozen.'));
+  }
+  box.append(card);
+}
+
+function chips(){
+  const box=$('stores');box.textContent='';
+  stores.forEach(s=>{
+    const on=!state.off.includes(s.code);
+    const b=btn(null,s.name,()=>{state.off=on?[...state.off,s.code]:state.off.filter(c=>c!==s.code);save();chips();render()});
+    b.setAttribute('aria-pressed',on);box.append(b);
+  });
+}
+
+function use(data){
+  stores=read(data);
+  const n=stores.reduce((a,s)=>a+s.products.length,0);
+  $('status').textContent=n.toLocaleString('nl-NL')+' prijzen van '+stores.length+' winkels geladen.';
+  chips();render();
+}
+
+function fail(e){
+  const s=$('status');
+  s.textContent='Prijzen laden lukt niet ('+e.message+'). ';
+  s.append(btn('link','Kies zelf het prijsbestand',()=>$('file').click()));
+}
+
+$('add').onsubmit=e=>{e.preventDefault();const t=$('term').value.trim();if(!t)return;state.items.unshift({term:t,pick:{}});$('term').value='';save();render()};
+$('file').onchange=async e=>{try{use(JSON.parse(await e.target.files[0].text()))}catch(err){fail(err)}};
+$('export').onclick=()=>{const t=JSON.stringify(state);navigator.clipboard.writeText(t).then(()=>alert('Gekopieerd. Plak het ergens om te bewaren.'),()=>prompt('Kopieer deze tekst:',t))};
+$('import').onclick=()=>{const t=prompt('Plak hier je bewaarde lijst:');if(!t)return;try{const d=JSON.parse(t);if(!Array.isArray(d.items)||!d.items.every(i=>i.term&&i.pick))throw 0;state={items:d.items,off:d.off||[]};save();chips();render()}catch(e){alert('Deze tekst is geen geldige lijst.')}};
+
+let stream=null, run=0;
+const msg=t=>$('scanmsg').textContent=t;
+function stopScan(){run++;if(stream)stream.getTracks().forEach(t=>t.stop());stream=null;$('camera').hidden=true}
+async function lookup(code){
+  msg('Code '+code+' opzoeken…');
+  try{
+    const r=await fetch('https://world.openfoodfacts.org/api/v2/product/'+encodeURIComponent(code)+'.json?fields=product_name,product_name_nl,brands');
+    const d=r.ok||r.status===404?await r.json():null;
+    if(!d)throw 0;
+    const p=d.product||{}, name=p.product_name_nl||p.product_name||'', brand=(p.brands||'').split(',')[0].trim();
+    if(!name){msg('Dit product is onbekend. Typ de naam zelf.');$('term').focus();return}
+    $('term').value=brand&&!norm(name).includes(norm(brand))?brand+' '+name:name;
+    msg('Gevonden. Maak de naam eventueel korter en tik op Toevoegen.');
+  }catch(e){msg('Opzoeken lukt nu niet. Typ de naam zelf.')}
+}
+async function startScan(){
+  msg('Camera starten…');
+  $('codeform').hidden=false;
+  if(!('BarcodeDetector' in window)||!navigator.mediaDevices){
+    msg('Scannen werkt niet in dit venster. Open de app in Chrome, of typ hieronder de cijfers. (versie 3)');
+    return;
+  }
+  stopScan();const mine=run;
+  try{
+    const detector=new BarcodeDetector({formats:['ean_13','ean_8','upc_a','upc_e']});
+    const s=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment'}});
+    if(mine!==run){s.getTracks().forEach(t=>t.stop());return}
+    stream=s;$('camera').hidden=false;$('video').srcObject=s;await $('video').play();
+    msg('Houd de streepjescode voor de camera.');
+    while(mine===run){
+      const found=await detector.detect($('video'));
+      if(mine===run&&found.length){const code=found[0].rawValue;stopScan();lookup(code);return}
+      await new Promise(r=>setTimeout(r,200));
+    }
+  }catch(e){if(mine===run){stopScan();msg('De camera start niet. Geef de app toestemming voor de camera.')}}
+}
+$('scan').onclick=startScan;
+$('codeform').onsubmit=e=>{e.preventDefault();const c=$('code').value.replace(/\s/g,'');if(/^\d{8,14}$/.test(c)){stopScan();lookup(c)}else msg('Typ 8 tot 14 cijfers.')};
+$('stop').onclick=()=>{stopScan();msg('')};
+
+render();
+fetch(URL_DATA).then(r=>{if(!r.ok)throw new Error('fout '+r.status);return r.json()}).then(use).catch(fail);
+</script>
+</body>
+</html>
